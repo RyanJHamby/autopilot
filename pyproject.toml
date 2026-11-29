@@ -3,7 +3,7 @@ name = "autopilot"
 version = "0.1.0"
 description = "Async agent system: scaffolds, guards, budget gate and spec handshake for GitHub repos"
 requires-python = ">=3.11"
-dependencies = ["pyyaml>=6"]
+dependencies = ["pyyaml>=6.0.4"]
 
 [project.scripts]
 ap = "autopilot.cli:main"

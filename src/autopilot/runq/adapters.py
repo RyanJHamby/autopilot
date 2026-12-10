@@ -1,5 +1,5 @@
 """Adapters: one small class per agent CLI. Each takes one step (a prompt, optionally resuming a session) and reports the
-reply text, the session id and token usage. Adding a provider means adding an adapter here and a route in policy/runq.yaml.
+reply text, the session id and token usage. Adding a provider means adding an adapter here and a route in the config (defaults.yaml, or policy/runq.yaml once the owner adds one).
   claude   Claude Code CLI (-p, stream-json, --resume)
   codex    OpenAI Codex CLI (exec --json, exec resume); turn.completed usage is cumulative, so we diff it per step
   command  any harness given as an argv template, for open-weights models (no resume: every step starts fresh from the
@@ -10,18 +10,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from dataclasses import dataclass, field
 from typing import Protocol
 
 from .meter import Usage
-
-
-@dataclass
-class Step:
-    text: str = ""
-    session_id: str | None = None
-    usage: Usage = field(default_factory=Usage)
-    error: str = ""
+from .step import Step
 
 
 class Adapter(Protocol):

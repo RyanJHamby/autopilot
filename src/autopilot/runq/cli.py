@@ -7,7 +7,8 @@
   stop-all | start-all      create or remove the STOP file (nothing starts while it exists; running jobs halt at the next step)
   run [--once]              start the next runnable job (one at a time); without --once, keep going until nothing is runnable
   budget                    tokens used and left per provider (day and week)
-Config: policy/runq.yaml (RUNQ_CONFIG to override). Queue: ~/.local/state/runq/runq.sqlite (RUNQ_DB to override)."""
+Config: RUNQ_CONFIG, else policy/runq.yaml if the owner made one (agents may not edit policy/), else the shipped
+defaults.yaml. Queue: ~/.local/state/runq/runq.sqlite (RUNQ_DB to override)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -29,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def load_config(path: str | None = None) -> tuple[Config, dict]:
-    p = Path(path or os.environ.get("RUNQ_CONFIG", ROOT / "policy/runq.yaml"))
+    owner = ROOT / "policy/runq.yaml"
+    p = Path(path or os.environ.get("RUNQ_CONFIG") or (owner if owner.exists() else Path(__file__).with_name("defaults.yaml")))
     raw = yaml.safe_load(p.read_text())
     lim = raw.get("limits", {})
     cfg = Config(

@@ -1,0 +1,12 @@
+[Unit]
+Description=Run a runq pass every 5 minutes
+# Installed but NOT enabled by bootstrap. Enable after `runq doctor`-style checks in docs/runq-host.md:  systemctl enable --now runq.timer
+# Stop at once:  systemctl disable --now runq.timer   (or `runq stop-all`, which stops a running job at its next step)
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

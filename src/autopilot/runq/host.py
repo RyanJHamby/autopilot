@@ -24,8 +24,8 @@ from autopilot.apx.github import GitHubError
 from autopilot.apx.runas import Launcher
 from autopilot.apx.sandbox import run_in_sandbox
 
-from . import notify
-from .brief import Brief, BriefError
+from . import audit, notify
+from .brief import RULES, Brief, BriefError
 from .meter import Usage
 from .runner import Config, run_job
 from .step import Step
@@ -33,11 +33,22 @@ from .store import Store
 
 HOST_SCHEMA = """
 create table if not exists host(job integer primary key, repo text not null, base_sha text not null, base_branch text not null,
-  pr integer);
+  pr integer, recoveries integer not null default 0);
 create table if not exists intake(source text primary key, job integer not null);
 """
 INTAKE_LABEL = "runq"
 YAML_BLOCK = re.compile(r"```ya?ml\n(.*?)```", re.S)
+MAX_IMPORTS_PER_PASS = 3          # a burst of labelled issues cannot flood the queue
+MAX_OPEN_JOBS = 10                # queued + paused + running; intake stops above this
+MAX_RECOVERIES = 2                # a job cut off this many times (timeout, OOM, reboot) is blocked instead of retried forever
+ROLES = Path(__file__).with_name("roles")
+
+
+def system_prompt(model_class: str) -> str:
+    """The per-class role plus the operating rules, sent as an appended system prompt: identical across steps, sessions and
+    jobs of a class, so it is a cached prefix instead of being repeated in every user turn."""
+    role = ROLES / f"{model_class}.md"
+    return (role.read_text().strip() + "\n\n" if role.is_file() else "") + RULES
 
 
 class HostError(RuntimeError):
@@ -75,13 +86,13 @@ class SandboxClaude:
     """runq adapter whose steps run as the agent account inside this job's checkout."""
     name, resumable = "claude", True
 
-    def __init__(self, host: Host, job: int, checks: list[str]):
-        self.host, self.job, self.checks = host, job, checks
+    def __init__(self, host: Host, job: int, checks: list[str], system: str = ""):
+        self.host, self.job, self.checks, self.system = host, job, checks, system
 
     def step(self, prompt, session_id, model, max_turns, cwd) -> Step:
         r = self.host.agent("step", {"job": self.job, "prompt": prompt, "session_id": session_id, "model": model,
                                      "max_turns": max_turns, "checks": self.checks, "max_budget_usd": self.host.step_budget_usd,
-                                     "binary": self.host.binary, "oauth_file": self.host.oauth_file})
+                                     "binary": self.host.binary, "oauth_file": self.host.oauth_file, "system": self.system})
         if not r.get("ok"):
             return Step(error=str(r.get("error", "agent step failed"))[:300])
         return Step(text=r.get("text", ""), session_id=r.get("session_id"), usage=Usage(**r.get("usage", {})), error=r.get("error", ""))
@@ -119,7 +130,7 @@ def publish(host: Host, store: Store, job: int, brief: Brief) -> str:
                for c in r.get("changes", [])]
     if not changes:
         return "done with no file changes; nothing to open"
-    hb = store.get(job)["handback"]
+    hb = re.sub(r"`{3,}", "''", store.get(job)["handback"])      # the agent's text cannot close the fence and inject markdown
     body = (f"Opened by runq job {job} on the apx host. Checks passed as `{host.agent_user}`.\n\n**Goal:** {brief.goal}\n\n"
             "**Definition of done:**\n" + "\n".join(f"- {d}" for d in brief.definition_of_done) +
             f"\n\n**Handback (agent's words, untrusted):**\n```\n{hb[:3000]}\n```\n")
@@ -136,13 +147,19 @@ def intake(host: Host, store: Store) -> list[int]:
     """Queue briefs from open, owner-created issues labelled `runq`. Each issue is imported once. Nothing is posted back."""
     store.db.executescript(HOST_SCHEMA)
     added = []
+    if len(store.list(("queued", "paused", "running"))) >= MAX_OPEN_JOBS:
+        return added
     for repo in sorted(host.repos):
         try:
             issues = host.api_for(repo)("GET", f"/repos/{repo}/issues?labels={INTAKE_LABEL}&state=open&creator={host.owner}&per_page=50")
         except (GitHubError, OSError):
             continue
         for i in issues or []:
+            if len(added) >= MAX_IMPORTS_PER_PASS:
+                return added
             src = f"{repo}#{i['number']}"
+            if (i.get("user") or {}).get("login") != host.owner:       # do not trust the API filter alone
+                continue
             if "pull_request" in i:
                 continue
             if store.db.execute("select 1 from intake where source=?", (src,)).fetchone():
@@ -155,7 +172,8 @@ def intake(host: Host, store: Store) -> list[int]:
                 d["repo"] = repo                       # an issue can only queue work for its own repo
                 b = Brief.from_dict(d).to_dict()
             except (BriefError, yaml.YAMLError, TypeError) as e:
-                host.notify("blocked", f"runq: brief rejected ({src})", str(e)[:500], click=i.get("html_url", ""))
+                host.notify("blocked", f"runq: brief rejected ({src})", str(e)[:300], click=i.get("html_url", ""))
+                audit.log("intake_rejected", source=src, why=str(e)[:300])
                 b = None
             jid = store.add(b or {"goal": f"rejected brief from {src}"})
             store.db.execute("insert into intake(source, job) values (?,?)", (src, jid))
@@ -164,6 +182,7 @@ def intake(host: Host, store: Store) -> list[int]:
                 store.set(jid, state="stopped", reason="brief rejected")
             else:
                 added.append(jid)
+                audit.log("intake", job=jid, source=src, repo=repo, model_class=b["model_class"], priority=b["priority"])
     return added
 
 
@@ -176,8 +195,17 @@ def gate_for(host: Host, repo: str):
 def run_once(host: Host, store: Store, cfg: Config) -> tuple[int | None, str]:
     # systemd never starts a oneshot pass while the last one is active, so a job still marked running was cut off (timeout,
     # reboot, OOM). Put it back in the queue; it resumes from its handback in a fresh session.
+    store.db.executescript(HOST_SCHEMA)
     for r in store.list(("running",)):
-        store.set(r["id"], state="queued", reason="recovered after an interrupted pass")
+        n = store.db.execute("update host set recoveries = recoveries + 1 where job=? returning recoveries", (r["id"],)).fetchone()
+        store.db.commit()
+        if n and n[0] > MAX_RECOVERIES:
+            store.set(r["id"], state="blocked", reason=f"cut off {n[0]} times (timeout, OOM or reboot); not retrying")
+            audit.log("blocked", job=r["id"], why="recoveries")
+            host.notify("blocked", f"runq job {r['id']} blocked", "Cut off repeatedly. See: runq show " + str(r["id"]))
+        else:
+            store.set(r["id"], state="queued", reason="recovered after an interrupted pass")
+            audit.log("recovered", job=r["id"])
     intake(host, store)
     if cfg.stop_file and Path(cfg.stop_file).exists():
         return None, "STOP file present"
@@ -188,19 +216,22 @@ def run_once(host: Host, store: Store, cfg: Config) -> tuple[int | None, str]:
         err = prepare(host, store, r["id"], brief.repo)
         if err:
             store.set(r["id"], state="blocked", reason=err)
-            host.notify("blocked", f"runq job {r['id']} blocked", err)
+            audit.log("blocked", job=r["id"], why=err[:300])
+            host.notify("blocked", f"runq job {r['id']} blocked", err[:200])
             return r["id"], "blocked"
-        jcfg = dataclasses.replace(cfg, gate=gate_for(host, brief.repo))
+        jcfg = dataclasses.replace(cfg, gate=gate_for(host, brief.repo), rules_in_prompt=False)
         checks = brief.checks()
 
         def checker(cmds, cwd, timeout, _job=r["id"]):
             res = host.agent("checks", {"job": _job, "checks": cmds, "timeout": timeout})
             return bool(res.get("passed")), res.get("output") or res.get("error", "checks did not run")
 
-        res = run_job(store, r["id"], jcfg, {"claude": SandboxClaude(host, r["id"], checks)}, "", checker)
+        audit.log("start", job=r["id"], repo=brief.repo, model_class=brief.model_class)
+        res = run_job(store, r["id"], jcfg, {"claude": SandboxClaude(host, r["id"], checks, system_prompt(brief.model_class))}, "", checker)
+        reason = store.get(r["id"])["reason"]
+        audit.log(res, job=r["id"], why=reason[:300], units=store.job_used(r["id"]))
         if res == "waiting":
             continue
-        reason = store.get(r["id"])["reason"]
         if res == "done":
             try:
                 url = publish(host, store, r["id"], brief)
@@ -209,9 +240,11 @@ def run_once(host: Host, store: Store, cfg: Config) -> tuple[int | None, str]:
                 store.set(r["id"], state="blocked", reason=f"publish failed: {type(e).__name__}: {str(e)[:200]}")
                 res, reason = "blocked", store.get(r["id"])["reason"]
             if url:
-                host.notify("pr", f"runq job {r['id']} done", f"{brief.goal}\n{url}", click=url if url.startswith("https://") else "")
+                audit.log("published", job=r["id"], result=url)
+                host.notify("pr", f"runq job {r['id']} done", f"{brief.goal[:120]}\n{url}", click=url if url.startswith("https://") else "")
         if res in ("blocked", "failed"):
-            host.notify(res, f"runq job {r['id']} {res}", f"{brief.goal}\n{reason[:800]}")
+            # owner-written goal and a runner-chosen category only: no agent text or check output leaves the box
+            host.notify(res, f"runq job {r['id']} {res}", f"{brief.goal[:120]}\n{reason.split(':')[0][:80]}. Details: runq show {r['id']}")
         return r["id"], res
     return None, "nothing runnable"
 

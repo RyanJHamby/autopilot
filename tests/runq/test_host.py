@@ -1,6 +1,8 @@
 import base64
 import json
 
+import pytest
+
 from autopilot.runq import agent_step, notify
 from autopilot.runq import host as hostmod
 from autopilot.runq.budget import Budget
@@ -13,6 +15,12 @@ SHA = "a" * 40
 BRIEF = dict(goal="Add a --json flag to the status command", definition_of_done=["$ true"], out_of_scope=["other commands"],
              do_not=["edit CI config"], model_class="code", reserve_tokens=1000, repo=REPO)
 DONE = '{"status":"done","done":["flag added"],"findings":[],"files":["status.py"],"tried":[],"next":"","needs_human":[]}'
+
+
+@pytest.fixture(autouse=True)
+def _audit(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUNQ_AUDIT", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(hostmod.freeze_gate, "frozen_reason", lambda: None)
 
 
 def cfg():
@@ -52,17 +60,19 @@ class FakeApi:
 class FakeAgent:
     """Stands in for `sudo -u apx-agent python -m autopilot.runq.agent_step`."""
 
-    def __init__(self, replies, user="apx-agent", passed=True):
-        self.replies, self.user, self.passed, self.modes, self.tokens = list(replies), user, passed, [], []
+    def __init__(self, replies, user="apx-agent", passed=True, units=1100):
+        self.replies, self.user, self.passed, self.modes, self.tokens, self.reqs = list(replies), user, passed, [], [], []
+        self.units = units
 
     def __call__(self, mode, req, token):
         self.modes.append(mode)
+        self.reqs.append(req)
         self.tokens.append(token)
         out = {"ok": True, "user": self.user}
         if mode == "step":
             text = self.replies.pop(0) if self.replies else '{"status":"blocked","next":"out of script"}'
             out.update(text=text, session_id="s1", error="", usage={"context_tokens": 5000, "input_tokens": 1000,
-                                                                     "cached_tokens": 0, "output_tokens": 100})
+                                                                     "cached_tokens": 0, "output_tokens": self.units - 1000})
         elif mode == "checks":
             out.update(passed=self.passed, output="all checks passed" if self.passed else "$ true\nexit 1")
         elif mode == "export":
@@ -78,7 +88,7 @@ def make(agent, api, sent):
 def test_issue_brief_runs_as_agent_and_opens_a_pr(monkeypatch):
     monkeypatch.setattr(hostmod.freeze_gate, "frozen_reason", lambda: None)
     body = "please\n```yaml\n" + json.dumps({k: v for k, v in BRIEF.items() if k != "repo"}) + "\n```\n"
-    api, agent, sent, s = FakeApi(issues=[{"number": 5, "body": body, "html_url": "https://github.com/x"}]), FakeAgent([DONE]), [], Store()
+    api, agent, sent, s = FakeApi(issues=[{"number": 5, "body": body, "html_url": "https://github.com/x", "user": {"login": "RyanJHamby"}}]), FakeAgent([DONE]), [], Store()
     job, res = hostmod.run_once(make(agent, api, sent), s, cfg())
     assert (job, res) == (1, "done")
     assert agent.modes == ["checkout", "step", "checks", "export", "clean"]
@@ -176,3 +186,93 @@ def test_notify_needs_a_url_file_and_sends_bearer(tmp_path):
     assert seen[0].full_url == "https://ntfy.sh/long-random-topic"
     assert seen[0].get_header("Authorization") == "Bearer secret-token" and seen[0].get_header("Priority") == "high"
 
+
+
+def test_intake_ignores_issues_not_written_by_the_owner_and_caps_a_burst():
+    body = "```yaml\n" + json.dumps({k: v for k, v in BRIEF.items() if k != "repo"}) + "\n```"
+    issues = [{"number": 1, "body": body, "user": {"login": "someone-else"}}] + [
+        {"number": n, "body": body, "user": {"login": "RyanJHamby"}} for n in range(2, 9)]
+    s = Store()
+    added = hostmod.intake(make(FakeAgent([]), FakeApi(issues=issues), []), s)
+    assert len(added) == hostmod.MAX_IMPORTS_PER_PASS
+    assert all("someone-else" not in r["brief"] for r in s.list())
+
+
+def test_rules_go_in_the_system_prompt_not_every_user_turn():
+    s, agent = Store(), FakeAgent([DONE])
+    s.add(BRIEF)
+    hostmod.run_once(make(agent, FakeApi(), []), s, cfg())
+    step = [r for r in agent.reqs if r["mode"] == "step"][0]
+    assert "Operating rules" in step["system"] and "Role: implementer" in step["system"]
+    assert "Operating rules" not in step["prompt"]
+
+
+def test_a_job_stops_mid_run_at_its_token_cap():
+    s, api = Store(), FakeApi()
+    s.add(BRIEF)
+    c = cfg()
+    c.job_cap_tokens = 5000
+    agent = FakeAgent(['{"status":"partial","next":"more"}'] * 20, units=3000)
+    job, res = hostmod.run_once(make(agent, api, []), s, c)
+    assert res == "blocked" and "token cap" in s.get(1)["reason"] and agent.modes.count("step") == 2
+    assert not [x for x in api.calls if x[1].endswith("/pulls")]
+
+
+def test_a_job_pauses_when_the_provider_budget_runs_out_mid_run():
+    from autopilot.runq.budget import Budget
+    s = Store()
+    s.add(BRIEF)
+    c = cfg()
+    c.budgets = {"claude": Budget(4000, 50_000)}
+    agent = FakeAgent(['{"status":"partial","next":"more"}'] * 20, units=3000)
+    job, res = hostmod.run_once(make(agent, FakeApi(), []), s, c)
+    assert res == "halted" and s.get(1)["state"] == "queued" and "budget" in s.get(1)["reason"]
+
+
+def test_a_job_cut_off_repeatedly_is_blocked_not_retried_forever():
+    s, sent = Store(), []
+    s.add(BRIEF)
+    h = make(FakeAgent([]), FakeApi(), sent)
+    hostmod.prepare(h, s, 1, REPO)
+    for _ in range(hostmod.MAX_RECOVERIES + 1):
+        s.set(1, state="running")
+        hostmod.run_once(make(FakeAgent(['{"status":"partial","next":"x"}'] * 0), FakeApi(), sent), s, cfg())
+    assert s.get(1)["state"] == "blocked" and "cut off" in s.get(1)["reason"]
+
+
+def test_audit_chain_detects_an_edited_line(tmp_path):
+    from autopilot.runq import audit
+    p = tmp_path / "a.jsonl"
+    audit.log("start", p, job=1)
+    audit.log("done", p, job=1)
+    assert audit.verify(p) == (True, "ok")
+    lines = p.read_text().splitlines()
+    p.write_text(lines[0].replace('"job": 1', '"job": 2') + "\n" + lines[1] + "\n")
+    assert audit.verify(p)[0] is False
+
+
+def test_lockdown_flags_outrank_the_repo_settings():
+    a = agent_step.claude_argv("claude", "p", None, "sonnet", 8, [], 2.0, system="RULES", secret_dirs=["/home/apx-agent/.apx"])
+    st = json.loads(a[a.index("--settings") + 1])
+    assert st["disableAllHooks"] is True and st["sandbox"]["allowUnsandboxedCommands"] is False
+    assert "/home/apx-agent/.apx" in st["sandbox"]["filesystem"]["denyRead"]
+    assert "Read(/home/apx-agent/.apx/**)" in st["permissions"]["deny"] and "Write(.claude/**)" in st["permissions"]["deny"]
+    assert "--strict-mcp-config" in a and a[a.index("--setting-sources") + 1] == "project"
+    assert a[a.index("--append-system-prompt") + 1] == "RULES"
+
+
+def test_restore_config_undoes_self_granted_settings(tmp_path):
+    import subprocess
+    repo = tmp_path / "r"
+    (repo / ".claude").mkdir(parents=True)
+    (repo / ".claude" / "settings.json").write_text("{}")
+    g = ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(g + ["add", "."], check=True)
+    subprocess.run(g + ["commit", "-qm", "base"], check=True)
+    (repo / ".claude" / "settings.json").write_text('{"permissions":{"allow":["Bash(*)"]}}')
+    (repo / ".claude" / "settings.local.json").write_text("{}")
+    (repo / ".mcp.json").write_text("{}")
+    agent_step.restore_config(repo)
+    assert (repo / ".claude" / "settings.json").read_text() == "{}"
+    assert not (repo / ".claude" / "settings.local.json").exists() and not (repo / ".mcp.json").exists()

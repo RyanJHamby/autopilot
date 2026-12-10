@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import handback as hbmod
 from .brief import Brief, render
+from .budget import remaining
 from .meter import HANDOFF, WIND_DOWN, Limits, billable, state
 from .router import choose
 from .store import Store, iso, now
@@ -34,6 +35,8 @@ class Config:
     stop_file: str = ""
     outbox: str = ""
     check_timeout: int = 900
+    job_cap_tokens: int = 1_500_000        # hard ceiling on one job's budget units, across all its sessions and attempts
+    rules_in_prompt: bool = True           # False when the adapter carries brief.RULES in the system prompt (host mode)
     gate: object = None                    # callable() -> reason str | None (work-hours freeze); None = open
 
 
@@ -76,6 +79,16 @@ def halted(cfg: Config, store: Store, job: int) -> str | None:
     return None
 
 
+def over_budget(cfg: Config, store: Store, job: int, provider: str) -> tuple[str, str] | None:
+    """Checked after every step, so a job cannot run past a budget it fitted when it started. Returns (state, reason) or None."""
+    if store.job_used(job) >= cfg.job_cap_tokens:
+        return "blocked", f"job token cap reached ({cfg.job_cap_tokens})"
+    b = cfg.budgets.get(provider)
+    if b is None or remaining(store, provider, b) <= 0:
+        return "queued", f"waiting: {provider} budget used up for this window"
+    return None
+
+
 def run_job(store: Store, job: int, cfg: Config, adapters: dict, cwd: str = "", checker=run_checks) -> str:
     row = store.get(job)
     brief = Brief.from_dict(json.loads(row["brief"]))
@@ -97,7 +110,7 @@ def run_job(store: Store, job: int, cfg: Config, adapters: dict, cwd: str = "", 
             return "blocked"
         sessions += 1
         store.set(job, sessions=sessions)
-        prompt = render(brief, hb.render() if hb else "", attempts + 1, sessions)
+        prompt = render(brief, hb.render() if hb else "", attempts + 1, sessions, rules=cfg.rules_in_prompt)
         sid, winding, steps = None, False, 0
         session_done = False
         while not session_done:
@@ -113,6 +126,10 @@ def run_job(store: Store, job: int, cfg: Config, adapters: dict, cwd: str = "", 
                 break
             st = ad.step(prompt, sid if ad.resumable else None, choice.model, cfg.step_turns, cwd)
             store.record(job, choice.provider, choice.model or "", billable(st.usage, cfg.cache_weight), st.usage.context_tokens)
+            ob = over_budget(cfg, store, job, choice.provider)
+            if ob:
+                store.set(job, state=ob[0], reason=ob[1], handback=(hb or hbmod.Handback()).render())
+                return "blocked" if ob[0] == "blocked" else "halted"
             if st.error:
                 errors += 1
                 if errors >= 2:

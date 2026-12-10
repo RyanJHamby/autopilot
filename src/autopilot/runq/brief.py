@@ -73,7 +73,7 @@ RULES = """Operating rules for this session:
 - When told to wind down, finish the current small step and reply with only the handback JSON."""
 
 
-def render(b: Brief, handback: str = "", attempt: int = 1, session: int = 1) -> str:
+def render(b: Brief, handback: str = "", attempt: int = 1, session: int = 1, rules: bool = True) -> str:
     def bullets(xs):
         return "\n".join(f"- {x}" for x in xs) or "- (none)"
     parts = [
@@ -85,6 +85,6 @@ def render(b: Brief, handback: str = "", attempt: int = 1, session: int = 1) -> 
         f"# Context (open only what you need)\n{bullets(b.context)}" if b.context else "",
         f"# Where the last session stopped (handback)\n{handback}" if handback else "",
         f"# Session {session}, attempt {attempt} of {b.max_attempts}",
-        RULES,
+        RULES if rules else "",
     ]
     return "\n\n".join(p for p in parts if p)

@@ -36,14 +36,32 @@ def job_dir(req: dict) -> Path:
     return root / f"runq-{job}"
 
 
+def lockdown_settings(secret_dirs: list[str]) -> dict:
+    """Passed with --settings, which outranks the checkout's own .claude/settings.json, so nothing the repo (or the agent, in an
+    earlier session of the same job) writes there can add hooks, widen tools or turn the sandbox off."""
+    secrets = [d.rstrip("/") for d in secret_dirs if d]
+    return {
+        "disableAllHooks": True,
+        "sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "filesystem": {"denyRead": secrets}},
+        "permissions": {
+            "deny": [f"Read({d}/**)" for d in secrets]
+            + [f"{t}({p})" for t in ("Edit", "Write") for p in (".claude/**", ".mcp.json", "CLAUDE.md", "AGENTS.md", ".github/**")]
+        },
+    }
+
+
 def claude_argv(binary: str, prompt: str, session_id: str | None, model: str | None, max_turns: int, checks: list[str],
-                max_budget_usd: float) -> list[str]:
-    """runq's stream-json argv plus apx's caps and tool lists: a dollar cap per step, only the brief's own check commands as Bash
-    tools, and no MCP, web, gh, commit, push, remote, config, ssh or sudo."""
+                max_budget_usd: float, system: str = "", secret_dirs: list[str] | None = None) -> list[str]:
+    """runq's stream-json argv plus apx's caps and tool lists (a dollar cap per step, only the brief's own check commands as Bash
+    tools, no MCP, web, gh, commit, push, remote, config, ssh or sudo), plus: project settings for CLAUDE.md only, no repo MCP
+    servers, the lockdown settings above, and the role/rules text as an appended system prompt (stable, so it is cached)."""
     base = adapters.ClaudeCLI(binary).argv(prompt, session_id, model, max_turns)
-    return base + ["--max-budget-usd", claude_runner.fmt(claude_runner.valid_budget(max_budget_usd)),
-                   "--allowedTools", ",".join(claude_runner.allowed_tools(checks)),
-                   "--disallowedTools", ",".join(claude_runner.DENY_TOOLS)]
+    a = base + ["--max-budget-usd", claude_runner.fmt(claude_runner.valid_budget(max_budget_usd)),
+                "--allowedTools", ",".join(claude_runner.allowed_tools(checks)),
+                "--disallowedTools", ",".join(claude_runner.DENY_TOOLS),
+                "--setting-sources", "project", "--strict-mcp-config",
+                "--settings", json.dumps(lockdown_settings(secret_dirs or []), separators=(",", ":"))]
+    return a + (["--append-system-prompt", system] if system else [])
 
 
 def do_checkout(req: dict) -> dict:
@@ -54,11 +72,25 @@ def do_checkout(req: dict) -> dict:
     return {"ok": True}
 
 
+CONFIG_PATHS = (".claude", ".mcp.json")
+
+
+def restore_config(repo: Path) -> None:
+    """Put the repo's own Claude config back to the checked-out commit before every step. The Edit/Write denies stop the agent's
+    file tools; this also undoes anything a test or script it ran wrote there, so no step starts with self-granted settings."""
+    import subprocess
+    for p in CONFIG_PATHS:
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "HEAD", "--", p], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "clean", "-fdq", "--", p], capture_output=True)
+
+
 def do_step(req: dict, run=None) -> dict:
     d = job_dir(req)
+    restore_config(d / "repo")
     token = Path(req["oauth_file"]).read_text().strip()
     argv = claude_argv(req.get("binary", "claude"), req["prompt"], req.get("session_id"), req.get("model"), int(req["max_turns"]),
-                       list(req.get("checks") or []), float(req["max_budget_usd"]))
+                       list(req.get("checks") or []), float(req["max_budget_usd"]), system=str(req.get("system", "")),
+                       secret_dirs=[str(Path(req["oauth_file"]).parent)])
     env = claude_runner.build_env(token, d / "home")
     env["AGENT_CLASS"] = "AC-3"
     rc, out, err = (run or adapters._run)(argv, str(d / "repo"), int(req.get("timeout", 1800)), env)

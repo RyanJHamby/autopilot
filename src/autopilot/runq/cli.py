@@ -41,6 +41,7 @@ def load_config(path: str | None = None) -> tuple[Config, dict]:
         headroom=int(lim.get("headroom_tokens", 30_000)),
         step_turns=int(raw.get("step_turns", 8)),
         max_steps=int(raw.get("max_steps_per_session", 25)),
+        job_cap_tokens=int(raw.get("job_cap_tokens", 1_500_000)),
         cache_weight=float(raw.get("cache_weight", 0.1)),
         budgets={k: Budget(int(v["day"]), int(v["week"])) for k, v in (raw.get("budgets") or {}).items()},
         routes=raw.get("routes") or {},

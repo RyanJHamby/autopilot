@@ -5,6 +5,7 @@ limits:
   headroom_tokens: 30000   # expected growth of one step; hand off early instead of overshooting the hard limit
 step_turns: 8              # agent turns per step between meter checks
 max_steps_per_session: 25
+job_cap_tokens: 1500000    # one job never spends more than this, whatever its handoffs and attempts (checked after every step)
 cache_weight: 0.1          # cached input counts at 10% toward budgets
 respect_work_hours_freeze: true   # policy/time.yaml: nothing starts during work hours; running jobs pause at the next step
 stop_file: ~/.local/state/runq/STOP

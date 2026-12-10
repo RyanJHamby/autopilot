@@ -18,6 +18,7 @@ Environment=PATH=/home/apx/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=RUNQ_DB=/home/apx/.apx/runq/runq.sqlite
 Environment=RUNQ_CONFIG=/home/apx/.apx/runq.yaml
 Environment=RUNQ_NOTIFY_FILE=/home/apx/.apx/runq-notify-url
+Environment=RUNQ_AUDIT=/home/apx/.apx/runq/audit.jsonl
 # apx.env: App id, installations, agent account (paths and ids only). runq.env (optional): RUNQ_STEP_BUDGET_USD and the like.
 ExecStart=/bin/sh -c 'set -a; . /home/apx/.apx/apx.env; [ ! -f /home/apx/.apx/runq.env ] || . /home/apx/.apx/runq.env; set +a; export PYTHONPATH=/srv/apx/current/src; exec /srv/apx/venv/bin/python -m autopilot.runq.cli host-run'
 # A long job is cut off here and resumes from its handback on the next pass (runq marks it queued again).

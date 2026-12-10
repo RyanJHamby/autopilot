@@ -13,6 +13,8 @@ What solo builders who run coding agents around the clock tend to converge on, c
 | A small always-on box, a dedicated non-admin account, headless `claude -p` under a scheduler rather than a tmux session someone babysits | systemd oneshot + timer (`runq.service`, `runq.timer`), the same shape as `apx.timer` |
 | Work arrives as written tasks and leaves as PRs a human reviews from the phone | briefs (`runq add`, or an owner-created issue labelled `runq`), each finished job becomes a PR on `agent/runq-<id>` |
 | The agent cannot push, merge or reach the network beyond what it needs | the model runs as `apx-agent` (egress: GitHub and the model API only), with apx's tool deny list (no `gh`, commit, push, MCP, web) and a dollar cap per step; the orchestrator opens the PR through the git data API, so the commit is App-made and signed |
+| Reusable per-task instructions instead of re-explaining in every prompt | the repo's own CLAUDE.md/AGENTS.md (loaded as project settings) plus a short role file per model class (`runq/roles/`) and the operating rules, sent once as an appended system prompt, which is a stable, cached prefix |
+| Cheap model by default, strong model only when the task needs it | routes: `chore` -> Haiku, `code` -> Sonnet, `plan` -> Opus; intake and brief validation use no model at all |
 | Push notifications to the phone | ntfy (one HTTPS POST per event; orchestrator lane only) |
 | Kill switches you can hit from a phone | `/pause` on the repo's `apx-control` issue (shared with apx), `runq stop-all` / `runq off` over SSH |
 | Subscription, not metered API, while it fits | Claude's support page says `claude -p` and the Agent SDK signed in with a plan still draw from the plan's limits; the change announced for June 15, 2026 is paused ([Anthropic support](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)). Keep extra usage off in your Claude account so a limit stops work instead of billing. |
@@ -72,10 +74,43 @@ Prerequisites: apx's host is bootstrapped and its doctor is green (`apx-agent` e
   `runq start-all` lifts it), or `/pause` on the repo's `apx-control` issue from the GitHub app, or `runq off`.
 - A PR from runq is an ordinary agent PR: apx's guard and checks run on it, and only you merge.
 
+## Safety: what is enforced in code, and what is only asked of the model
+
+Anything only written in a prompt is a request, so every limit that matters is also enforced outside the model:
+
+| Control | Enforced by |
+|---|---|
+| Which repos | `ALLOWED_REPOS` and the App's installations; checked before any checkout |
+| Who can queue work | owner-created issues only (API filter and a second check of the author), at most 3 imports per pass and 10 open jobs |
+| What the model can touch | runs as `apx-agent` (no App key, read-only one-hour token only during checkout); egress lane: GitHub and `api.anthropic.com` only |
+| Tools | `--allowedTools` (file tools, `git status/diff/log`, the brief's own check commands) and apx's deny list (MCP, web, `gh`, commit, push, remote, config, ssh, sudo) |
+| Repo config cannot widen any of that | `--settings` outranks the repo's `.claude/settings.json`: hooks off, sandbox forced with no unsandboxed fallback, token directory unreadable, `.claude/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `.github/` not editable; `--strict-mcp-config`; `.claude/` and `.mcp.json` reset to the checked-out commit before every step |
+| Spend | per provider day/week budgets checked after every step (the job pauses when the window is used up), a per-job cap (`job_cap_tokens`), `--max-budget-usd` per step, extra usage off in your Claude account |
+| Context | at 100K live context the agent is told to wind down; if it does not hand back, the session ends anyway; a handoff happens before 250K (headroom 30K); Claude Code's own auto-compact at 200K is the backstop inside a step |
+| Loops | max steps per session, attempts, handoffs, the same check failure twice, two adapter errors in a row, and at most 2 recoveries from a cut-off pass |
+| Output | a PR only, opened by the orchestrator; apx's guard and checks run on it; only you merge |
+| Audit | `~/.apx/runq/audit.jsonl` (apx-only, hash-chained; `runq audit` verifies it) plus per-step spend in the queue database |
+
+Asked of the model only (the role file and rules in the system prompt): staying inside the goal and out-of-scope lists, not
+repeating failed approaches, writing a compact handback. If it ignores them, the controls above still bound what it can do.
+
+Risks that remain:
+- **The definition-of-done checks run code the agent wrote** (tests, scripts). A "done" is a signal to open a PR, not proof; apx's
+  CI on the PR and your review are the real gate.
+- **Prompt injection through repo content.** Your own repos are the only inputs, but a file, a dependency's README or a test fixture
+  can still carry instructions. With no web, no MCP, no write token and egress limited to GitHub and the model API, the realistic
+  worst case is a bad PR, or code in a test that reads the Claude token through a path the sandbox misses and sends it to GitHub
+  with an attacker's token planted in the content. Rotate the token (`claude setup-token`) if a PR ever looks hostile.
+- **Shared kernel.** `apx-agent` and `apx` share the host kernel; a local privilege escalation could reach the App key. Stage 2 in
+  apx-linux-host.md (rootless podman or gVisor per job) is the answer if that risk ever matters.
+- **Issue bodies can be edited by anyone with write access** after you create them. You are the only collaborator; each issue is
+  imported once, when first seen.
+
 ## What is verified
 
 Unit tests (`tests/runq/test_host.py`) cover the whole pass with a fake agent account and a fake GitHub: the issue brief is
 imported once, only the checkout gets a git token, a result from the wrong account is refused, an out-of-scope repo is blocked
 before any checkout, the phone pause halts the job, failed checks never open a PR, an interrupted job is requeued, and the agent's
-argv keeps apx's caps. **Not verified:** nothing here has run on the real host yet, under real systemd or the real `claude` CLI.
+argv keeps apx's caps and lockdown settings, budgets and the job cap stop a job mid-run, intake ignores other authors and caps a
+burst, repeated cut-offs block a job, rules travel in the system prompt, and an edited audit line breaks the chain. **Not verified:** nothing here has run on the real host yet, under real systemd or the real `claude` CLI.
 The first real job (step 3 above) is that test.

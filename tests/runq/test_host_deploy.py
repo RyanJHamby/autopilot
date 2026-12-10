@@ -1,7 +1,6 @@
 from pathlib import Path
 
 
-
 def test_units_and_bootstrap_install_runq_without_enabling_it():
 
     root = Path(__file__).resolve().parents[2]

@@ -71,6 +71,9 @@ class Store:
                         (iso(t or now()), job, provider, model, units, context))
         self.db.commit()
 
+    def job_used(self, job: int) -> int:
+        return int(self.db.execute("select coalesce(sum(units),0) from spend where job = ?", (job,)).fetchone()[0])
+
     def used(self, since: dt.datetime, provider: str | None = None) -> int:
         q, a = "select coalesce(sum(units),0) from spend where at >= ?", [iso(since)]
         if provider:

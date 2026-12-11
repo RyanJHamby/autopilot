@@ -7,6 +7,8 @@
   stop-all | start-all      create or remove the STOP file (nothing starts while it exists; running jobs halt at the next step)
   run [--once]              start the next runnable job (one at a time); without --once, keep going until nothing is runnable
   budget                    tokens used and left per provider (day and week)
+  host-run                  on the apx host only: import `runq` issue briefs, then run at most one job as the agent account
+                            and open its PR (runq.host; the systemd timer calls this)
 Config: RUNQ_CONFIG, else policy/runq.yaml if the owner made one (agents may not edit policy/), else the shipped
 defaults.yaml. Queue: ~/.local/state/runq/runq.sqlite (RUNQ_DB to override)."""
 from __future__ import annotations
@@ -39,6 +41,7 @@ def load_config(path: str | None = None) -> tuple[Config, dict]:
         headroom=int(lim.get("headroom_tokens", 30_000)),
         step_turns=int(raw.get("step_turns", 8)),
         max_steps=int(raw.get("max_steps_per_session", 25)),
+        job_cap_tokens=int(raw.get("job_cap_tokens", 1_500_000)),
         cache_weight=float(raw.get("cache_weight", 0.1)),
         budgets={k: Budget(int(v["day"]), int(v["week"])) for k, v in (raw.get("budgets") or {}).items()},
         routes=raw.get("routes") or {},
@@ -102,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"job {job}: {res}")
             if job is None or "--once" in rest:
                 break
+    elif cmd == "host-run":
+        from . import host
+        cfg, _ = load_config()
+        job, res = host.run_once(host.from_apx_env(), s, cfg)
+        print(f"job {job}: {res}")
     elif cmd == "budget":
         cfg, _ = load_config()
         t = now()

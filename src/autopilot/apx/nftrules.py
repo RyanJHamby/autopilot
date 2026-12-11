@@ -20,7 +20,7 @@ whole load fail, which keeps the old table (or keeps apx from starting). An incl
 This module only renders text. Whether the kernel enforces it is checked by deploy/linux/egress-selftest.sh on a real Linux kernel.
 
     python -m autopilot.apx.nftrules nft --uid apx=1001 --uid apx-ci=1002 --uid apx-agent=1003
-    python -m autopilot.apx.nftrules dnsmasq [--control-host NAME]
+    python -m autopilot.apx.nftrules dnsmasq [--control-host NAME] [--notify-host NAME]
 """
 
 import argparse
@@ -53,9 +53,11 @@ def _hostname(name: object) -> str:
     return name
 
 
-def lanes(control_host: str | None = None) -> dict[str, tuple[str, ...]]:
-    """lane -> allowed names. The orchestrator gets GitHub, plus the control-plane host if one is given; nobody else gets that host."""
-    orch = firewall.GITHUB + ((_hostname(control_host),) if control_host is not None else ())
+def lanes(control_host: str | None = None, notify_host: str | None = None) -> dict[str, tuple[str, ...]]:
+    """lane -> allowed names. The orchestrator gets GitHub, plus the control-plane host and the phone-notification host (runq's ntfy
+    server) if given; no sandbox lane ever gets either, so model output and PR code cannot reach them."""
+    extra = tuple(_hostname(h) for h in (control_host, notify_host) if h is not None)
+    orch = firewall.GITHUB + tuple(dict.fromkeys(extra))
     return {"ci": firewall.LANES["ci"], "exec": firewall.LANES["exec"], "orch": orch}
 
 
@@ -138,14 +140,16 @@ def render_nft(uids: dict[str, int], dns_port: int = DEFAULT_DNS_PORT, lockdown_
     return "\n".join(out) + "\n"
 
 
-def render_dnsmasq(control_host: str | None = None, upstream: str = "9.9.9.9", dns_port: int = DEFAULT_DNS_PORT) -> str:
+def render_dnsmasq(
+    control_host: str | None = None, upstream: str = "9.9.9.9", dns_port: int = DEFAULT_DNS_PORT, notify_host: str | None = None
+) -> str:
     port = _port(dns_port)
     try:
         up = ipaddress.IPv4Address(upstream)
     except (ipaddress.AddressValueError, ValueError) as e:
         raise ValueError(f"upstream must be an IPv4 address, got {upstream!r}") from e
     by_host: dict[str, list[str]] = {}
-    for lane, names in lanes(control_host).items():
+    for lane, names in lanes(control_host, notify_host).items():
         for h in names:
             by_host.setdefault(h, []).append(lane)
     hosts = sorted(by_host)
@@ -178,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     n.add_argument("--lockdown-dir", default=LOCKDOWN_DIR)
     d = sub.add_parser("dnsmasq", help="print the allowlist resolver config")
     d.add_argument("--control-host")
+    d.add_argument("--notify-host", help="runq's ntfy server, orchestrator lane only")
     d.add_argument("--upstream", default="9.9.9.9")
     d.add_argument("--dns-port", type=int, default=DEFAULT_DNS_PORT)
     a = p.parse_args(argv)
@@ -185,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.what == "nft":
             text = render_nft(dict(a.uid), a.dns_port, a.lockdown_dir)
         else:
-            text = render_dnsmasq(a.control_host, a.upstream, a.dns_port)
+            text = render_dnsmasq(a.control_host, a.upstream, a.dns_port, a.notify_host)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

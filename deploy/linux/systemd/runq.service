@@ -1,0 +1,34 @@
+[Unit]
+Description=runq, one pass: import owner briefs, run at most one bounded agent job, open its PR (the timer runs it every 5 minutes)
+Documentation=https://github.com/RyanJHamby/autopilot/blob/main/docs/runq-host.md
+Requires=apx-nft.service apx-dns.service
+After=apx-nft.service apx-dns.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The queue runs as the orchestrator (it holds the App key and opens PRs); every model step and check is dropped to apx-agent with
+# sudo, exactly like apx's own agent lane (runq/host.py). Same egress lanes, same accounts, same release tree.
+User=apx
+Group=apx
+WorkingDirectory=/srv/apx/current
+Environment=HOME=/home/apx
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=/home/apx/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RUNQ_DB=/home/apx/.apx/runq/runq.sqlite
+Environment=RUNQ_CONFIG=/home/apx/.apx/runq.yaml
+Environment=RUNQ_NOTIFY_FILE=/home/apx/.apx/runq-notify-url
+Environment=RUNQ_AUDIT=/home/apx/.apx/runq/audit.jsonl
+# apx.env: App id, installations, agent account (paths and ids only). runq.env (optional): RUNQ_STEP_BUDGET_USD and the like.
+ExecStart=/bin/sh -c 'set -a; . /home/apx/.apx/apx.env; [ ! -f /home/apx/.apx/runq.env ] || . /home/apx/.apx/runq.env; set +a; export PYTHONPATH=/srv/apx/current/src; exec /srv/apx/venv/bin/python -m autopilot.runq.cli host-run'
+# A long job is cut off here and resumes from its handback on the next pass (runq marks it queued again).
+TimeoutStartSec=4h
+MemoryMax=4G
+TasksMax=2048
+CPUQuota=200%
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# NoNewPrivileges is deliberately NOT set: sudo is setuid, and sudo is how model steps are dropped to apx-agent.

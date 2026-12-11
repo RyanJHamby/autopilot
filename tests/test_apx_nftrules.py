@@ -287,3 +287,16 @@ def test_the_cli_fails_loudly_on_bad_input_and_prints_nothing_on_stdout():
     assert r.returncode != 0 and r.stdout == "" and "root" in r.stderr.lower() or r.returncode != 0
     assert run_cli("nft", "--uid", "apx=abc").returncode != 0
     assert run_cli("nft").returncode != 0
+
+
+def test_a_notify_host_is_added_to_the_orchestrator_only_and_never_to_a_sandbox_lane():
+    got = nftrules.lanes(notify_host="ntfy.sh")
+    assert "ntfy.sh" in got["orch"]
+    assert "ntfy.sh" not in got["ci"] and "ntfy.sh" not in got["exec"]
+    conf = nftrules.render_dnsmasq(notify_host="ntfy.sh")
+    assert "nftset=/ntfy.sh/4#inet#apx#orch_v4" in conf
+
+
+def test_a_notify_host_must_be_a_plain_hostname():
+    with pytest.raises(ValueError):
+        nftrules.lanes(notify_host="https://ntfy.sh/topic")

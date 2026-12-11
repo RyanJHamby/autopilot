@@ -18,7 +18,7 @@
 # It does NOT install any secret (the GitHub App key and the Claude token are copied in by you afterwards, see docs/apx-linux-host.md),
 # it installs no uv/node/claude toolchain (see the doc: those are owner decisions), and it deletes nothing.
 #
-# Knobs (environment): ADMIN_USER (required), DRY_RUN, APX_CODE_URL, APX_SHA, CONTROL_HOST, DNS_UPSTREAM, PIP_PACKAGES,
+# Knobs (environment): ADMIN_USER (required), DRY_RUN, APX_CODE_URL, APX_SHA, CONTROL_HOST, NOTIFY_HOST, DNS_UPSTREAM, PIP_PACKAGES,
 #   SKIP_PACKAGES / SKIP_SYSTEMD / SKIP_SSHD (=1, for testing in a container that has no systemd or sshd).
 set -euo pipefail
 
@@ -28,6 +28,7 @@ DRY_RUN="${DRY_RUN:-0}"
 CODE_URL="${APX_CODE_URL:-https://github.com/RyanJHamby/autopilot.git}"
 WANT_SHA="${APX_SHA:-}"
 CONTROL_HOST="${CONTROL_HOST:-}"
+NOTIFY_HOST="${NOTIFY_HOST:-}"  # runq's ntfy server (e.g. ntfy.sh); the orchestrator lane only, never a sandbox lane
 DNS_UPSTREAM="${DNS_UPSTREAM:-9.9.9.9}"  # the allowlist resolver's upstream; some providers' addresses are refused by Quad9
 PIP_PACKAGES="${PIP_PACKAGES:-pyyaml pytest}"
 SKIP_PACKAGES="${SKIP_PACKAGES:-0}"
@@ -67,6 +68,9 @@ case "$ADMIN_USER" in apx | apx-ci | apx-agent | apx-dns | root) say "ADMIN_USER
 [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || { say "ADMIN_USER is not a plain account name"; exit 1; }
 if [ -n "$CONTROL_HOST" ] && ! [[ "$CONTROL_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
   say "CONTROL_HOST must be a plain lowercase hostname"; exit 1
+fi
+if [ -n "$NOTIFY_HOST" ] && ! [[ "$NOTIFY_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+  say "NOTIFY_HOST must be a plain lowercase hostname (ntfy.sh, not a URL)"; exit 1
 fi
 [ -d "$here/../../src/autopilot/apx" ] || { say "run this from a checkout of the autopilot repo"; exit 1; }
 if [ "$DRY_RUN" != 1 ]; then
@@ -110,7 +114,7 @@ if [ "$DRY_RUN" != 1 ]; then
 fi
 
 # --- directories and tool homes ---------------------------------------------------------------------------------------------------
-run install -d -m 700 -o apx -g apx /home/apx/.apx /home/apx/.apx/work /home/apx/.local /home/apx/.local/bin
+run install -d -m 700 -o apx -g apx /home/apx/.apx /home/apx/.apx/work /home/apx/.apx/runq /home/apx/.local /home/apx/.local/bin
 run install -d -m 700 -o apx-ci -g apx-ci /home/apx-ci/work /home/apx-ci/.local /home/apx-ci/.local/bin
 run install -d -m 700 -o apx-agent -g apx-agent /home/apx-agent/work /home/apx-agent/.apx /home/apx-agent/.local /home/apx-agent/.local/bin
 # Shared and world-readable, NOT writable by the sandbox: the code it runs and the interpreter it uses.
@@ -178,6 +182,7 @@ else
   "${render_env[@]}" python3 -m autopilot.apx.nftrules nft --uid "apx=$(id -u apx)" --uid "apx-ci=$(id -u apx-ci)" --uid "apx-agent=$(id -u apx-agent)" >"$nft_tmp"
   dns_args=(dnsmasq)
   [ -z "$CONTROL_HOST" ] || dns_args+=(--control-host "$CONTROL_HOST")
+  [ -z "$NOTIFY_HOST" ] || dns_args+=(--notify-host "$NOTIFY_HOST")
   dns_args+=(--upstream "$DNS_UPSTREAM")
   "${render_env[@]}" python3 -m autopilot.apx.nftrules "${dns_args[@]}" >"$dns_tmp"
   nft -c -f "$nft_tmp" || { say "nft rejected the generated rules; nothing installed"; exit 1; }
@@ -189,10 +194,12 @@ fi
 put root:root 755 /usr/local/sbin/apx-lockdown <"$here/lockdown.sh"
 # The dead-man heartbeat, root-owned and outside /srv/apx for the same reason: it holds the watcher's beat secret.
 put root:root 755 /usr/local/sbin/apx-beat <"$here/beat.sh"
+# runq's control command for the admin account (runq ls / add / stop-all / off ...), root-owned for the same reason.
+put root:root 755 /usr/local/bin/runq <"$here/runq.sh"
 
 # --- services ------------------------------------------------------------------------------------------------------------------------
 if [ "$SKIP_SYSTEMD" != 1 ]; then
-  for unit in apx-nft.service apx-dns.service apx.service apx.timer apx-updater.service apx-updater.timer apx-beat.service apx-beat.timer; do
+  for unit in apx-nft.service apx-dns.service apx.service apx.timer apx-updater.service apx-updater.timer apx-beat.service apx-beat.timer runq.service runq.timer; do
     put root:root 644 "/etc/systemd/system/$unit" <"$here/systemd/$unit"
   done
   # The unit's MemoryMax is a fallback. Cap the whole apx cgroup (sandboxed children included) at about 75% of RAM, never below 4 GB,
@@ -212,6 +219,7 @@ EOF
   run systemctl restart apx-dns.service  # a changed config is only read on start
   say "NOT enabled (you do this after the doctor passes): apx.timer, apx-updater.timer"
   say "NOT enabled (needs /etc/apx-beat/watcher first, see deploy/linux/beat.sh): apx-beat.timer"
+  say "NOT enabled (after the steps in docs/runq-host.md): runq.timer"
 fi
 
 # --- ssh -------------------------------------------------------------------------------------------------------------------------------

@@ -60,7 +60,7 @@ jobs:
           git checkout -b "$BR"
           for i in 1 2 3; do git push origin "$BR" && break; [ "$i" = 3 ] && exit 1; sleep $((i * 5)); done
           echo "BR=$BR" >> "$GITHUB_ENV"
-      - uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         id: agent
         env:
           CLAUDE_BRANCH: autopilot/kit-fix-${{ github.event.issue.number }}-${{ github.run_id }}
